@@ -170,8 +170,19 @@ $("bSign").onclick = async () => {
   }
 };
 
+// Collections the old security rules don't let anyone list: read their known records one by one.
+const KNOWN_DOCS = { meta: ["bootstrap", "directory", "seed"] };
+
 async function readAll(path, onPage) {
   const out = [];
+  if (KNOWN_DOCS[path]) {
+    for (const id of KNOWN_DOCS[path]) {
+      const d = await fdb.doc(path + "/" + id).get();
+      if (d.exists) out.push({ path: path + "/" + id, data: conv(d.data()) });
+    }
+    onPage(out.length);
+    return out;
+  }
   let last = null;
   for (;;) {
     let q = fdb.collection(path).orderBy(firebase.firestore.FieldPath.documentId()).limit(1000);
@@ -194,7 +205,12 @@ $("bRead").onclick = async () => {
   try {
     for (const c of lists) {
       say("sRead", "Reading " + c + "… (" + read + " records so far)");
-      dump[c] = await readAll(c, n => { read += n; say("sRead", "Reading " + c + "… (" + read + " records so far)"); });
+      try {
+        dump[c] = await readAll(c, n => { read += n; say("sRead", "Reading " + c + "… (" + read + " records so far)"); });
+      } catch (e) {
+        if (e.code === "permission-denied") throw new Error("The old system doesn't let this account read \"" + c + "\". Send this message to whoever set up the system.");
+        throw e;
+      }
       doneCols++;
       $("pRead").style.width = (doneCols / lists.length * 100) + "%";
       if (dump[c].length || !c.startsWith("archive/")) {

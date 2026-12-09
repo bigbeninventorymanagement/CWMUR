@@ -16504,6 +16504,8 @@ window.__appReceiverList=true;/* IM Big Ben additions (extras-1):
   "use strict";
   var FS = window.__FS;
   var PEOPLE = ["Kenneth Dela Cruz", "John Louie Bernardo", "Luisa Sta. Maria", "Rosemarie Mendoza"];
+  // "Inspected by" choices on PO deliveries and warehouse receiving (any other name can still be typed)
+  var INSPECTORS = ["Kenneth Dela Cruz", "Luisa Sta. Maria", "John Louie Bernardo"];
   var user = null;
   var canRecord = function (u) { return !!u && (u.role === "admin" || u.role === "warehouseman"); };
   var isAdmin = function (u) { return !!u && u.role === "admin"; };
@@ -16538,6 +16540,7 @@ window.__appReceiverList=true;/* IM Big Ben additions (extras-1):
     ],
     reports: [
       { k: "mur", l: "Material utilization", tab: "mur", hideTabs: true },
+      { k: "dmur", l: "Daily MUR (consumed)", tab: "dmur", hideTabs: true },
       { k: "status", l: "Stock status", tab: "status", hideTabs: true },
       { k: "receiving", l: "Receiving register", tab: "receiving", hideTabs: true },
       { k: "issuance", l: "Issuance register", tab: "issuance", hideTabs: true },
@@ -16586,13 +16589,23 @@ window.__appReceiverList=true;/* IM Big Ben additions (extras-1):
     try { return el.matches(token); } catch (e) { return false; }
   }
 
+  // PO page: the app draws its own tabs; "MDR / TS monitoring" is ours and replaces them on screen
+  function poSubs(r) {
+    var wrap = document.querySelector("#view > div:not(.panel)");
+    if (!wrap || !wrap.querySelector(".tabs")) return;
+    var mine = r.sub === "relmon";
+    if (mine) ensureRelMon(wrap);
+    Array.prototype.forEach.call(wrap.children, function (el) {
+      el.classList.toggle("sb-off", mine ? el.id !== "sbRelMon" : el.id === "sbRelMon");
+    });
+  }
   function applySubs() {
     var r = route();
     // sidebar: open only the current page's sub-menu
     document.querySelectorAll("#side nav a.nav-sub").forEach(function (a) {
       a.classList.toggle("sb-open", a.dataset.parent === r.page);
     });
-    if (r.page === "purchaseorders") return; // the app handles its own tabs
+    if (r.page === "purchaseorders") { poSubs(r); return; } // the app handles its own tabs
     var list = subsFor(r.page, user);
     var cur = list.filter(function (s) { return s.k === r.sub; })[0] || list[0];
     document.querySelectorAll("#side nav a.nav-sub").forEach(function (a) {
@@ -16608,7 +16621,8 @@ window.__appReceiverList=true;/* IM Big Ben additions (extras-1):
     if (cur.custom === "trace") ensureTrace(wrap);
     Array.prototype.forEach.call(wrap.children, function (el) {
       var show;
-      if (el.id === "sbTrace") show = cur.custom === "trace";
+      if (el.classList.contains("readonly-banner")) show = true; // "your access can view … but not record"
+      else if (el.id === "sbTrace") show = cur.custom === "trace";
       else if (cur.custom) show = false;
       else if (el.classList.contains("tabs")) show = !cur.hideTabs && !!cur.tab;
       else if (!cur.show) show = true;
@@ -16745,14 +16759,22 @@ window.__appReceiverList=true;/* IM Big Ben additions (extras-1):
     // Inspected by: always our list. Received by: newer app builds have their own list
     // (Settings > Delivery receivers, which also fills the plate number); then the names are added to it.
     var appReceivers = !!window.__appReceiverList;
-    document.querySelectorAll(appReceivers ? "#poForm [name=inspectedBy]" : "#poForm [name=receivedBy], #poForm [name=inspectedBy]").forEach(function (f) {
+    document.querySelectorAll(appReceivers ? "#sbNone" : "#poForm [name=receivedBy]").forEach(function (f) {
       if (f.dataset.sbPeople) return;
       f.dataset.sbPeople = "1";
       f.setAttribute("list", "sbPeopleList");
       f.setAttribute("autocomplete", "off");
       if (!f.placeholder) f.placeholder = "Pick or type a name";
     });
-    if (!document.getElementById("sbPeopleList")) datalist("sbPeopleList", PEOPLE);
+    if (!appReceivers && !document.getElementById("sbPeopleList")) datalist("sbPeopleList", PEOPLE);
+    document.querySelectorAll("#poForm [name=inspectedBy], #rrForm [name=inspectedBy]").forEach(function (f) {
+      if (f.dataset.sbInsp) return;
+      f.dataset.sbInsp = "1";
+      f.setAttribute("list", "sbInspList");
+      f.setAttribute("autocomplete", "off");
+      if (!f.placeholder) f.placeholder = "Pick or type a name";
+    });
+    if (!document.getElementById("sbInspList")) datalist("sbInspList", INSPECTORS);
   }
   // The app's own receiver list is rebuilt each time "Received by" gets focus: add the names to it.
   document.addEventListener("focusin", function (e) {
@@ -16987,9 +17009,361 @@ window.__appReceiverList=true;/* IM Big Ben additions (extras-1):
     if (sel.value !== opt.value) { sel.value = opt.value; sel.dispatchEvent(new Event("change", { bubbles: true })); }
     relHint("Set from PO# " + po + ": project " + opt.value + ".");
   }, true);
-  document.addEventListener("click", function (e) {
-    if (e.target && e.target.closest && e.target.closest("#relSave")) setTimeout(function () { relSync(); if (!Object.keys(relPicked).length) relHint(""); }, 1500);
-  });
+  // the app empties its summary line once a release is saved: clear our note with it
+  function relTick() {
+    var sum = document.getElementById("relSum");
+    if (sum && !sum.textContent.trim() && Object.keys(relPicked).length) { relPicked = {}; relHint(""); }
+  }
+
+  // ------------------------------------------------------------------ PO > MDR / TS monitoring
+  // Lists every MDR / TS release. "View" opens the app's own slip (print, edit details, void);
+  // "Add items" releases more PO items on the same MDR# / TS#.
+  var canRelease = function (u) { return !!u && (u.role === "admin" || u.role === "warehouseman"); };
+  window.__poSubs = function (list, u) {
+    if (u) user = u;
+    list = (list || []).slice();
+    var at = list.map(function (x) { return x[0]; }).indexOf("release");
+    if (at < 0) at = list.map(function (x) { return x[0]; }).indexOf("monitor") - 1;
+    list.splice(at + 1, 0, ["relmon", "MDR / TS monitoring"]);
+    return list;
+  };
+  var q2 = function (v) { return Math.round((Number(v) || 0) * 100) / 100; };
+  var relQty = function (line) { return q2((line.releases || []).reduce(function (t, r) { return t + (Number(r.qty) || 0); }, 0)); };
+  var relLeft = function (line) { return Math.max(0, q2((Number(line.qtyAccepted) || 0) - relQty(line))); };
+  // same rule as the app's delivery status
+  function deliveryStatus(d) {
+    if (d.voided) return "Voided";
+    var acc = (d.lines || []).reduce(function (t, l) { return t + (Number(l.qtyAccepted) || 0); }, 0);
+    if (!acc) return "Rejected";
+    var rel = (d.lines || []).reduce(function (t, l) { return t + relQty(l); }, 0);
+    return rel <= 0 ? "Pending release" : rel + 1e-9 < acc ? "Partially released" : "Released";
+  }
+  function toast(text, kind) {
+    var box = document.getElementById("toasts");
+    if (!box) { box = document.createElement("div"); box.id = "toasts"; box.setAttribute("aria-live", "polite"); document.body.appendChild(box); }
+    var t = document.createElement("div"); t.className = "toast toast-" + (kind || "ok"); t.textContent = text; box.appendChild(t);
+    setTimeout(function () { t.remove(); }, kind === "error" ? 7000 : 3500);
+  }
+  function errText(e) {
+    if (e && e.code === "aborted") return "Someone else saved this at the same time. Try again.";
+    if (e && e.code === "permission-denied") return "Your access can’t do this.";
+    return (e && e.message) || String(e);
+  }
+  var relState = { rows: [], shown: [], extra: [], looking: null };
+
+  function ensureRelMon(wrap) {
+    var s = wrap.querySelector("#sbRelMon");
+    if (s) return s;
+    s = document.createElement("section");
+    s.className = "panel"; s.id = "sbRelMon";
+    var y = new Date().getFullYear();
+    s.innerHTML =
+      '<div class="panel-head"><h2>MDR / TS monitoring</h2></div>' +
+      '<p class="hint">Every MDR and Transfer Slip released. Open one to print it, correct its details, or add more PO items to the same MDR# / TS#.</p>' +
+      '<form class="toolbar" id="rmForm" autocomplete="off">' +
+      '<label>Date from<input type="date" name="from" value="' + y + '-01-01"></label>' +
+      '<label>to<input type="date" name="to"></label>' +
+      '<label>Document<select name="doc"><option value="">MDR + TS</option><option>MDR</option><option>TS</option></select></label>' +
+      '<label>Project<select name="proj"><option value="">All projects</option></select></label>' +
+      '<label>Status<select name="st"><option value="active">Not voided</option><option value="voided">Voided</option><option value="">All</option></select></label>' +
+      '<label class="grow">MDR# / TS# or find<input type="search" name="q" placeholder="Type the MDR# or TS# (e.g. 1394588), or a PO#, item, issued to, RS#" autofocus></label>' +
+      '<button class="btn btn-primary">Load</button>' +
+      '<button type="button" class="btn btn-ghost" id="rmXlsx">Export to Excel</button>' +
+      "</form>" +
+      '<section class="ledger tr-sum" id="rmKpis"></section>' +
+      '<div class="table-wrap tall"><table class="list"><thead><tr><th>Date</th><th>Document</th><th>Project / BU</th><th>Issued to</th><th>RS#</th><th>PO#</th><th>Items</th><th class="n">Value</th><th>Released by</th><th></th></tr></thead>' +
+      '<tbody id="rmRows"><tr><td colspan="10" class="muted">Loading</td></tr></tbody></table></div>';
+    wrap.appendChild(s);
+    var f = s.querySelector("#rmForm");
+    f.addEventListener("submit", function (e) { e.preventDefault(); loadRel(s); });
+    ["doc", "proj", "st"].forEach(function (n) { f[n].addEventListener("change", function () { drawRel(s); }); });
+    f.q.addEventListener("input", function () { lookupDoc(s); drawRel(s); });
+    // Enter on a number opens that slip right away
+    f.q.addEventListener("keydown", function (e) {
+      if (e.key !== "Enter") return;
+      e.preventDefault();
+      var go = function () {
+        if (relState.shown.length === 1 && window.__relView) window.__relView(relState.shown[0]);
+        else if (!relState.shown.length && docQ(f.q.value)) toast("No MDR / TS with that number.", "error");
+      };
+      if (relState.looking) relState.looking.then(go); else go();
+    });
+    setTimeout(function () { try { f.q.focus(); } catch (e) {} }, 0);
+    s.querySelector("#rmXlsx").addEventListener("click", function () { exportRel(); });
+    s.querySelector("#rmRows").addEventListener("click", function (e) {
+      var b = e.target.closest("[data-rv],[data-ra]"); if (!b) return;
+      var r = relState.rows.filter(function (x) { return x.id === (b.dataset.rv || b.dataset.ra); })[0]; if (!r) return;
+      if (b.dataset.rv) {
+        if (window.__relView) window.__relView(r); else toast("Open Purchase Orders again, then try View.", "error");
+      } else addItemsDialog(r);
+    });
+    loadRel(s);
+    return s;
+  }
+  // the app's slip dialog can edit or void a release: read the list again once a dialog closes
+  var relTimer = null;
+  document.addEventListener("close", function (e) {
+    var s = document.getElementById("sbRelMon");
+    if (!s || s.classList.contains("sb-off") || !e.target || e.target.tagName !== "DIALOG") return;
+    clearTimeout(relTimer);
+    relTimer = setTimeout(function () { if (!document.querySelector("dialog[open]")) loadRel(s); }, 400);
+  }, true);
+  var relSeq = 0;
+  async function loadRel(s) {
+    var f = s.querySelector("#rmForm"), body = s.querySelector("#rmRows"), mySeq = ++relSeq;
+    body.innerHTML = '<tr><td colspan="10" class="muted">Loading</td></tr>';
+    try {
+      var w = [];
+      if (f.from.value) w.push(FS.where("date", ">=", f.from.value));
+      if (f.to.value) w.push(FS.where("date", "<=", f.to.value));
+      var rows = await allDocs("poReleases", w);
+      if (mySeq !== relSeq) return; // a newer load is on its way
+      rows.forEach(function (r) { r.id = r.__id; });
+      rows.sort(function (a, b) { return String(b.date || "").localeCompare(String(a.date || "")) || (Number(b.ts) || 0) - (Number(a.ts) || 0); });
+      relState.rows = rows;
+      var projs = {}; rows.forEach(function (r) { if (r.businessUnit) projs[r.businessUnit] = 1; });
+      var cur = f.proj.value;
+      f.proj.innerHTML = '<option value="">All projects</option>' + Object.keys(projs).sort().map(function (p) { return "<option" + (p === cur ? " selected" : "") + ">" + esc(p) + "</option>"; }).join("");
+      lookupDoc(s);
+      drawRel(s);
+    } catch (e) { if (mySeq === relSeq) body.innerHTML = '<tr><td colspan="10" class="muted">Couldn’t load the releases: ' + esc(errText(e)) + "</td></tr>"; }
+  }
+  // "1394588", "MDR# 1394588", "ts 9395" -> {type, no}
+  function docQ(q) {
+    var m = /^\s*(mdr|ts)?\s*#?\s*(\d+)\s*$/i.exec(q || "");
+    return m ? { type: m[1] ? m[1].toUpperCase() : "", no: m[2] } : null;
+  }
+  // a number not in the loaded dates is looked up in every date
+  var lookTimer = null;
+  function lookupDoc(s) {
+    clearTimeout(lookTimer);
+    var f = s.querySelector("#rmForm"), d = docQ(f.q.value);
+    relState.extra = [];
+    if (!d) { relState.looking = null; return; }
+    var have = relState.rows.some(function (r) { return String(r.docNo) === d.no && (!d.type || r.docType === d.type); });
+    if (have) { relState.looking = null; return; }
+    relState.looking = new Promise(function (done) {
+      lookTimer = setTimeout(async function () {
+        try {
+          var got = await allDocs("poReleases", [FS.where("docNo", "==", d.no)]);
+          var now = docQ(f.q.value);
+          if (now && now.no === d.no) {
+            relState.extra = got.map(function (r) { r.id = r.__id; r.__outside = true; return r; })
+              .filter(function (r) { return !relState.rows.some(function (x) { return x.id === r.id; }); });
+          }
+        } catch (e) { console.warn("MDR / TS lookup", e); }
+        relState.looking = null;
+        if (docQ(f.q.value) && docQ(f.q.value).no === d.no) drawRel(s);
+        done();
+      }, 250);
+    });
+  }
+  function relValue(r) { return (r.lines || []).reduce(function (t, l) { return t + (Number(l.total) || (Number(l.qty) || 0) * (Number(l.cost) || 0)); }, 0); }
+  function drawRel(s) {
+    var f = s.querySelector("#rmForm"), q = f.q.value.trim().toLowerCase(), d = docQ(q);
+    var list = d ? relState.rows.concat(relState.extra || []).filter(function (r) {
+      // a typed number: every slip whose number starts with it, voided or not, whatever the other filters say
+      return String(r.docNo || "").indexOf(d.no) === 0 && (!d.type || r.docType === d.type);
+    }).sort(function (a, b) { return (String(a.docNo) === d.no ? 0 : 1) - (String(b.docNo) === d.no ? 0 : 1); }) : relState.rows.filter(function (r) {
+      if (f.doc.value && r.docType !== f.doc.value) return false;
+      if (f.proj.value && r.businessUnit !== f.proj.value) return false;
+      if (f.st.value === "active" && r.voided) return false;
+      if (f.st.value === "voided" && !r.voided) return false;
+      if (!q) return true;
+      var hay = [r.docType + "# " + r.docNo, r.docNo, r.issuedTo, r.rsNo, r.businessUnit, r.plateNo, r.remarks]
+        .concat((r.lines || []).map(function (l) { return l.poNo + " " + l.description + " " + (l.supplier || ""); })).join(" ").toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
+    relState.shown = list;
+    var live = list.filter(function (r) { return !r.voided; });
+    var kp = function (k, v, sub) { return '<div class="kpi"><span class="k">' + k + '</span><b class="v">' + v + '</b><span class="sub">' + sub + "</span></div>"; };
+    s.querySelector("#rmKpis").innerHTML =
+      kp("MDR", live.filter(function (r) { return r.docType === "MDR"; }).length, "released") +
+      kp("Transfer slips", live.filter(function (r) { return r.docType === "TS"; }).length, "released") +
+      kp("Items", live.reduce(function (t, r) { return t + (r.lines || []).length; }, 0), "lines on these slips") +
+      kp("Value", fmtMoney(live.reduce(function (t, r) { return t + relValue(r); }, 0)), "released, not voided");
+    var can = canRelease(user);
+    s.querySelector("#rmRows").innerHTML = list.length ? list.map(function (r) {
+      var pos = Array.from(new Set((r.lines || []).map(function (l) { return l.poNo; }).filter(Boolean))).join(", ");
+      var items = (r.lines || []).map(function (l) { return esc(l.description) + " <span class=\"muted\">" + fmtQty(l.qty) + " " + esc(l.uom || "") + "</span>"; });
+      var more = items.length > 3 ? '<br><span class="muted">+' + (items.length - 3) + " more</span>" : "";
+      var tag = (r.voided ? ' <span class="pill pill-bad">Voided</span>' : (r.editHistory || []).length ? ' <span class="pill pill-muted">Edited</span>' : "") +
+        (r.__outside ? ' <span class="pill pill-muted">outside the dates above</span>' : "");
+      return "<tr" + (r.voided ? ' class="voided"' : "") + "><td>" + fmtDate(r.date) + "</td><td><b>" + esc(r.docType) + "# " + esc(r.docNo) + "</b>" + tag + "</td><td>" + esc(r.businessUnit) +
+        "</td><td>" + esc(r.issuedTo) + "</td><td>" + esc(r.rsNo) + "</td><td>" + esc(pos) + "</td><td>" + items.slice(0, 3).join("<br>") + more +
+        '</td><td class="n">' + fmtMoney(relValue(r)) + "</td><td>" + esc(r.releasedBy || r.by || "") + '</td><td class="nowrap">' +
+        '<button type="button" class="btn btn-ghost btn-sm" data-rv="' + esc(r.id) + '">View</button>' +
+        (can && !r.voided ? ' <button type="button" class="btn btn-ghost btn-sm" data-ra="' + esc(r.id) + '">Add items</button>' : "") + "</td></tr>";
+    }).join("") : '<tr><td colspan="10" class="muted">' + (d ? (relState.looking ? "Looking up " + esc(d.no) + "…" : "No MDR / TS with that number.") : "No MDR / TS in these dates.") + "</td></tr>";
+  }
+  function exportRel() {
+    if (!window.XLSX) return toast("Excel export isn’t ready yet. Try again.", "error");
+    var X = window.XLSX, rows = [["Date", "Document", "No.", "Project / BU", "Issued to", "RS#", "Plate No.", "PO#", "Supplier", "Item", "Unit", "Qty", "Cost", "Total", "Line remarks", "Released by", "Status"]];
+    relState.shown.forEach(function (r) {
+      (r.lines || []).forEach(function (l) {
+        rows.push([r.date, r.docType, r.docNo, r.businessUnit, r.issuedTo, r.rsNo, r.plateNo, l.poNo, l.supplier, l.description, l.uom, Number(l.qty) || 0, Number(l.cost) || 0, Number(l.total) || 0, l.remarks || "", r.releasedBy || r.by || "", r.voided ? "Voided" : "Released"]);
+      });
+    });
+    var wb = X.utils.book_new(); X.utils.book_append_sheet(wb, X.utils.aoa_to_sheet(rows), "MDR-TS");
+    X.writeFile(wb, "mdr-ts-monitoring_" + new Date().toISOString().slice(0, 10) + ".xlsx");
+  }
+
+  // ---- add more PO items to a saved MDR / TS
+  async function openPoLines(upTo) {
+    var ds = await allDocs("poDeliveries", [FS.where("status", "in", ["Pending release", "Partially released"])]);
+    var out = [];
+    ds.forEach(function (d) {
+      if (d.voided || (upTo && String(d.date || "") > upTo)) return;
+      (d.lines || []).forEach(function (l, i) {
+        var left = relLeft(l);
+        if (left > 0) out.push({ id: d.__id, index: i, d: d, l: l, left: left });
+      });
+    });
+    out.sort(function (a, b) { return String(a.d.date || "").localeCompare(String(b.d.date || "")) || String(a.d.poNo).localeCompare(String(b.d.poNo)); });
+    return out;
+  }
+  function addItemsDialog(rel) {
+    var dlg = document.createElement("dialog");
+    dlg.className = "dialog dialog-wide";
+    dlg.innerHTML =
+      '<div class="dialog-body"><h2>Add items to ' + esc(rel.docType) + "# " + esc(rel.docNo) + "</h2>" +
+      '<p class="hint">Project / BU: <b>' + esc(rel.businessUnit) + "</b> · " + fmtDate(rel.date) + (rel.issuedTo ? " · issued to " + esc(rel.issuedTo) : "") +
+      ". Tick the PO items to add; they are released on this same " + esc(rel.docType) + "#. Items for " + esc(rel.businessUnit) + " are listed first. Only deliveries received on or before " + fmtDate(rel.date) + " are listed.</p>" +
+      '<div class="toolbar"><label class="grow">Find<input type="search" class="ai-find" placeholder="PO#, supplier, item, project"></label></div>' +
+      '<div class="table-wrap tall"><table class="list"><thead><tr><th></th><th>Received</th><th>PO#</th><th>Supplier</th><th>Item</th><th>Unit</th><th>Project</th><th class="n">Balance</th><th class="n">Add qty</th><th>Remarks</th></tr></thead>' +
+      '<tbody class="ai-rows"><tr><td colspan="10" class="muted">Loading</td></tr></tbody></table></div>' +
+      '<p class="hint ai-sum"></p>' +
+      '<label style="display:block;max-width:520px">Reason for adding *<input class="ai-why" required placeholder="e.g. items left out of the original slip"></label>' +
+      '<div class="actions"><button type="button" class="btn btn-ghost" data-close>Cancel</button><button type="button" class="btn btn-primary ai-save" disabled>Add to ' + esc(rel.docType) + "# " + esc(rel.docNo) + "</button></div></div>";
+    document.body.appendChild(dlg);
+    dlg.addEventListener("close", function () { dlg.remove(); });
+    dlg.addEventListener("click", function (e) { if (e.target.matches("[data-close]")) dlg.close(); });
+    dlg.showModal();
+    var picks = {}, lines = [], body = dlg.querySelector(".ai-rows"), find = dlg.querySelector(".ai-find"), save = dlg.querySelector(".ai-save");
+    var same = function (x) { return String(x.d.project || "").toUpperCase() === String(rel.businessUnit || "").toUpperCase(); };
+    function draw() {
+      var q = find.value.trim().toLowerCase();
+      var list = lines.filter(function (x) { return !q || (x.d.poNo + " " + x.d.supplier + " " + x.l.description + " " + x.d.project).toLowerCase().indexOf(q) >= 0; });
+      body.innerHTML = list.length ? list.map(function (x) {
+        var k = x.id + "|" + x.index, p = picks[k];
+        return '<tr data-k="' + esc(k) + '"' + (same(x) ? "" : ' class="muted"') + '><td><input type="checkbox" class="ai-k"' + (p ? " checked" : "") + '></td><td>' + fmtDate(x.d.date) + "</td><td>" + esc(x.d.poNo) + "</td><td>" + esc(x.d.supplier) +
+          "</td><td>" + esc(x.l.description) + "</td><td>" + esc(x.l.uom) + "</td><td>" + esc(x.d.project) + (same(x) ? "" : ' <span class="pill pill-warn">other project</span>') +
+          '</td><td class="n">' + fmtQty(x.left) + '</td><td class="n"><input class="n ai-q" type="number" min="0" step="any" max="' + x.left + '" value="' + (p ? esc(p.qty) : "") + '"' + (p ? "" : " disabled") + '></td>' +
+          '<td><input class="ai-r" value="' + (p ? esc(p.remarks) : "") + '"' + (p ? "" : " disabled") + "></td></tr>";
+      }).join("") : '<tr><td colspan="10" class="muted">No received PO items are waiting to be released.</td></tr>';
+      var n = Object.keys(picks).filter(function (k) { return q2(picks[k].qty) > 0; }).length;
+      dlg.querySelector(".ai-sum").textContent = n ? n + " item" + (n === 1 ? "" : "s") + " to add" : "";
+      save.disabled = !n;
+    }
+    find.addEventListener("input", draw);
+    body.addEventListener("change", function (e) {
+      var tr = e.target.closest("tr[data-k]"); if (!tr) return;
+      var k = tr.dataset.k, x = lines.filter(function (y) { return y.id + "|" + y.index === k; })[0];
+      if (e.target.matches(".ai-k")) { if (e.target.checked) picks[k] = { qty: x.left, remarks: "" }; else delete picks[k]; draw(); }
+    });
+    body.addEventListener("input", function (e) {
+      var tr = e.target.closest("tr[data-k]"); if (!tr || !picks[tr.dataset.k]) return;
+      if (e.target.matches(".ai-q")) picks[tr.dataset.k].qty = e.target.value;
+      if (e.target.matches(".ai-r")) picks[tr.dataset.k].remarks = e.target.value;
+      var n = Object.keys(picks).filter(function (k) { return q2(picks[k].qty) > 0; }).length;
+      dlg.querySelector(".ai-sum").textContent = n ? n + " item" + (n === 1 ? "" : "s") + " to add" : "";
+      save.disabled = !n;
+    });
+    openPoLines(String(rel.date || "")).then(function (got) {
+      lines = got.sort(function (a, b) { return (same(b) ? 1 : 0) - (same(a) ? 1 : 0); });
+      draw();
+    }).catch(function (e) { body.innerHTML = '<tr><td colspan="10" class="muted">Couldn’t load the PO items: ' + esc(errText(e)) + "</td></tr>"; });
+    save.addEventListener("click", async function () {
+      var list = Object.keys(picks).map(function (k) { var p = k.split("|"); return { id: p[0], index: Number(p[1]), qty: picks[k].qty, remarks: picks[k].remarks }; })
+        .filter(function (p) { return q2(p.qty) > 0; });
+      if (!list.length) return;
+      var other = list.filter(function (p) { var x = lines.filter(function (y) { return y.id === p.id && y.index === p.index; })[0]; return x && !same(x); });
+      var why = String(dlg.querySelector(".ai-why").value || "").trim();
+      if (!why) { toast("Enter the reason for adding these items.", "error"); dlg.querySelector(".ai-why").focus(); return; }
+      if (other.length && !confirm(other.length + " of these items are for a different project than " + rel.businessUnit + ". Add them to " + rel.docType + "# " + rel.docNo + " anyway?")) return;
+      save.disabled = true;
+      try {
+        var res = await addToRelease(rel.id, list, why);
+        toast(res.docType + "# " + res.docNo + ": " + list.length + " item" + (list.length === 1 ? "" : "s") + " added.");
+        dlg.close();
+        var s = document.getElementById("sbRelMon"); if (s) loadRel(s);
+        if (window.__relReload) { try { window.__relReload(); } catch (e) {} }
+        if (window.__relView) window.__relView(res);
+      } catch (e) { toast(errText(e), "error"); save.disabled = false; }
+    });
+  }
+  async function addToRelease(relId, picks, why) {
+    var u = user;
+    why = String(why || "").trim();
+    if (!why) throw new Error("Enter the reason for adding these items.");
+    picks = (picks || []).filter(function (p) { return q2(p.qty) > 0; });
+    if (!picks.length) throw new Error("Enter a quantity to add for at least one item.");
+    if (!canRelease(u)) throw new Error("Your access can’t release PO items.");
+    var db = FS.initializeFirestore();
+    var set = await FS.getDoc(FS.doc(db, "settings", "app"));
+    var archivedBefore = (set.exists() && set.data().archivedBefore) || "";
+    return FS.runTransaction(db, async function (tx) {
+      var rref = FS.doc(db, "poReleases", relId), rs = await tx.get(rref);
+      if (!rs.exists()) throw new Error("Release not found.");
+      var rel = rs.data();
+      if (rel.voided) throw new Error(rel.docType + "# " + rel.docNo + " is voided. Make a new release instead.");
+      if (archivedBefore && String(rel.date || "") < archivedBefore) throw new Error(rel.docType + "# " + rel.docNo + " is in an archived period and can’t be changed.");
+      var ids = Array.from(new Set(picks.map(function (p) { return p.id; })));
+      var snaps = await Promise.all(ids.map(function (id) { return tx.get(FS.doc(db, "poDeliveries", id)); }));
+      var dels = {};
+      snaps.forEach(function (s, i) {
+        if (!s.exists()) throw new Error("A PO delivery was not found.");
+        dels[ids[i]] = s.data();
+        if (dels[ids[i]].voided) throw new Error("PO " + dels[ids[i]].poNo + " was voided.");
+        if (String(dels[ids[i]].date || "") > String(rel.date || "")) throw new Error("PO " + dels[ids[i]].poNo + " was received after " + rel.docType + "# " + rel.docNo + " (" + rel.date + "). Release it on a new slip.");
+      });
+      var want = {}, notes = {};
+      picks.forEach(function (p) {
+        var k = p.id + "|" + p.index;
+        want[k] = q2((want[k] || 0) + (Number(p.qty) || 0));
+        if (String(p.remarks || "").trim()) notes[k] = String(p.remarks).trim();
+      });
+      Object.keys(want).forEach(function (k) {
+        var p = k.split("|"), d = dels[p[0]], l = d.lines[p[1]];
+        if (!l) throw new Error("A PO line was not found.");
+        var left = relLeft(l);
+        if (want[k] > left + 1e-9) throw new Error(l.description + " (PO " + d.poNo + "): only " + left + " " + l.uom + " left to release, " + want[k] + " entered.");
+      });
+      var head = { releaseId: relId };
+      ["docType", "docNo", "issuedTo", "date", "time", "rsNo", "businessUnit", "remarks", "issuingWarehouse", "plateNo", "releasedBy", "deliveredBy", "approvedBy", "by"]
+        .forEach(function (f) { head[f] = rel[f] == null ? "" : rel[f]; });
+      var relLines = (rel.lines || []).map(function (l) { return Object.assign({}, l); }), changes = [];
+      ids.forEach(function (id) {
+        var d = dels[id];
+        var nl = d.lines.map(function (l, i) {
+          var k = id + "|" + i, add = want[k];
+          if (!add) return l;
+          var rels = (l.releases || []).map(function (r) { return Object.assign({}, r); });
+          var cost = Number(l.cost) || 0;
+          // add to the slip's own line only when it is clearly the same item at the same cost
+          var mine = rels.filter(function (r) { return r.releaseId === relId; })[0];
+          var on = mine && relLines.filter(function (x) {
+            return x.deliveryId === id && Number(x.index) === i && x.description === l.description && x.uom === l.uom && Number(x.cost) === cost;
+          })[0];
+          if (mine) mine.qty = q2((Number(mine.qty) || 0) + add); else rels.push(Object.assign({}, head, { qty: add }));
+          if (on) {
+            on.qty = q2((Number(on.qty) || 0) + add); on.total = q2(on.qty * cost);
+            if (notes[k]) on.remarks = on.remarks ? on.remarks + "; " + notes[k] : notes[k];
+          } else {
+            relLines.push({ deliveryId: id, index: i, poNo: d.poNo, supplier: d.supplier, project: d.project, description: l.description, uom: l.uom, qty: add, cost: cost, total: q2(add * cost), remarks: notes[k] || "" });
+          }
+          changes.push("added " + l.description + " " + add + " " + (l.uom || "") + " (PO " + d.poNo + ")");
+          return Object.assign({}, l, { releases: rels });
+        });
+        tx.update(FS.doc(db, "poDeliveries", id), { lines: nl, status: deliveryStatus(Object.assign({}, d, { lines: nl })), updatedAt: FS.serverTimestamp() });
+      });
+      if (!changes.length) throw new Error("Nothing to add.");
+      var by = { uid: u.uid, name: u.name };
+      var upd = { lines: relLines, editedAt: FS.serverTimestamp(), editedBy: by, editHistory: (rel.editHistory || []).concat([{ at: Date.now(), by: by, reason: "Items added: " + why, changes: changes }]) };
+      tx.update(rref, upd);
+      return Object.assign({}, rel, upd, { editedAt: null, id: relId });
+    });
+  }
 
   // ------------------------------------------------------------------ wiring
   var css = document.createElement("style");
@@ -17009,6 +17383,7 @@ window.__appReceiverList=true;/* IM Big Ben additions (extras-1):
     combo("destSel", "newDest", "destHint", "destinations", false);
     combo("buSel", "newBu", "buHint", "businessUnits", true);
     suggestPO();
+    relTick();
     var wrap = document.querySelector("#view > div");
     var key = location.hash + "|" + (wrap ? wrap.children.length : 0) + "|" + document.querySelectorAll("#side nav a.nav-sub").length;
     if (wrap !== lastWrap || key !== lastKey) { lastWrap = wrap; lastKey = key; applySubs(); }
@@ -17571,7 +17946,7 @@ This typically indicates that your device does not have a healthy Internet conne
         <td>${m(se.description)}</td><td>${m(se.uom)}</td><td>${m(ne.project)}</td><td>${m(ne.category||"")}</td><td class="n">${K(se.qtyAccepted)}</td><td class="n">${K(se.released)}</td><td class="n">${K(se.balance)}</td>
         <td class="n"><input class="n rq" type="number" min="0" step="any" max="${se.balance}" value="${Ht?m(g[pt]):""}" ${Ht?"":"disabled"}></td>
         <td><input class="rn" value="${m(w[pt]||"")}" ${Ht?"":"disabled"} placeholder="e.g. 35451-35500" aria-label="Remarks for ${m(se.description)}"></td></tr>`}).join(""):Le(13,"No received PO items are waiting to be released.");let Y=Object.values(g).filter(ne=>Number(ne)>0).length,ce=Object.keys(g).filter(ne=>Number(g[ne])>0&&!V.some(({d:se,i:Fe})=>se.id+"|"+Fe===ne)).length;b("#relSum",e).textContent=Y?`${Y} item${Y===1?"":"s"} on this ${f.docType.value}${ce?` (${ce} hidden by Find)`:""}`:"",b("#relRecent",e).innerHTML=a.length?a.slice(0,15).map((ne,se)=>`<tr${ne.voided?' class="voided"':""}><td>${me(ne.date)}</td><td><b>${m(ne.docType)}# ${m(ne.docNo)}</b>${ne.voided?" "+jt("Voided"):""}</td>
-      <td>${m(ne.issuedTo)}</td><td>${m(ne.businessUnit)}</td><td class="n">${ne.lines.length}</td><td>${m(ne.by)}</td><td><button type="button" class="btn btn-ghost btn-sm" data-rel="${se}">View</button></td></tr>`).join(""):Le(7,"No releases yet in these dates.")}let $=()=>jl(f.docType.value==="TS"?"ts":"mdr").then(D=>{b("#relNo",e).textContent=`${f.docType.value}# ${D}`}).catch(()=>{});function A(){f.reset(),f.date.value=Me(),f.time.value=Ql(),f.issuingWarehouse.value=n.issuingWarehouses?.[0]||"",f.releasedBy.value=t.user.name,f.approvedBy.value=n.notedBy||"",$()}f&&(A(),b("#relFind",e).addEventListener("input",M),f.docType.addEventListener("change",()=>{M(),$()}),b("#relRows",e).addEventListener("change",D=>{let _=D.target.closest("tr[data-k]");if(!_)return;let V=_.dataset.k,[Y,ce]=V.split("|"),ne=s.find(se=>se.id===Y).lines[ce];D.target.matches(".rk")&&(D.target.checked?g[V]=ne.balance:delete g[V],M()),D.target.matches(".rq")&&(g[V]=D.target.value)}),b("#relRows",e).addEventListener("input",D=>{let _=D.target.closest("tr[data-k]");_&&(D.target.matches(".rq")&&(g[_.dataset.k]=D.target.value),D.target.matches(".rn")&&(w[_.dataset.k]=D.target.value))}),b("#relSave",e).addEventListener("click",async D=>{let _=D.currentTarget;if(!f.reportValidity())return;let V=Object.fromEntries(["date","time","docType","issuingWarehouse","plateNo","releasedBy","deliveredBy","approvedBy","issuedTo","rsNo","businessUnit","remarks"].map(ce=>[ce,f[ce].value])),Y=Object.entries(g).map(([ce,ne])=>{let[se,Fe]=ce.split("|");return{id:se,index:Number(Fe),qty:ne,remarks:w[ce]||""}});try{let ce=await We(_,()=>CP(V,Y,t.user));te(`${ce.docType}# ${ce.docNo} saved: ${ce.lines.length} item${ce.lines.length===1?"":"s"} released.`),Object.keys(g).forEach(ne=>delete g[ne]),Object.keys(w).forEach(ne=>delete w[ne]),A(),await q(),R(ce)}catch(ce){te(Ie(ce),"error")}}),b("#relRecent",e).addEventListener("click",D=>{let _=D.target.closest("[data-rel]");_&&R(a[_.dataset.rel])}));let P=D=>D.docType==="TS"?Zh(D,n):SS(D,n);function R(D){let _=Ct(`<div class="dialog-body">${P(D)}${cd(D)}
+      <td>${m(ne.issuedTo)}</td><td>${m(ne.businessUnit)}</td><td class="n">${ne.lines.length}</td><td>${m(ne.by)}</td><td><button type="button" class="btn btn-ghost btn-sm" data-rel="${se}">View</button></td></tr>`).join(""):Le(7,"No releases yet in these dates.")}let $=()=>jl(f.docType.value==="TS"?"ts":"mdr").then(D=>{b("#relNo",e).textContent=`${f.docType.value}# ${D}`}).catch(()=>{});function A(){f.reset(),f.date.value=Me(),f.time.value=Ql(),f.issuingWarehouse.value=n.issuingWarehouses?.[0]||"",f.releasedBy.value=t.user.name,f.approvedBy.value=n.notedBy||"",$()}f&&(A(),b("#relFind",e).addEventListener("input",M),f.docType.addEventListener("change",()=>{M(),$()}),b("#relRows",e).addEventListener("change",D=>{let _=D.target.closest("tr[data-k]");if(!_)return;let V=_.dataset.k,[Y,ce]=V.split("|"),ne=s.find(se=>se.id===Y).lines[ce];D.target.matches(".rk")&&(D.target.checked?g[V]=ne.balance:delete g[V],M()),D.target.matches(".rq")&&(g[V]=D.target.value)}),b("#relRows",e).addEventListener("input",D=>{let _=D.target.closest("tr[data-k]");_&&(D.target.matches(".rq")&&(g[_.dataset.k]=D.target.value),D.target.matches(".rn")&&(w[_.dataset.k]=D.target.value))}),b("#relSave",e).addEventListener("click",async D=>{let _=D.currentTarget;if(!f.reportValidity())return;let V=Object.fromEntries(["date","time","docType","issuingWarehouse","plateNo","releasedBy","deliveredBy","approvedBy","issuedTo","rsNo","businessUnit","remarks"].map(ce=>[ce,f[ce].value])),Y=Object.entries(g).map(([ce,ne])=>{let[se,Fe]=ce.split("|");return{id:se,index:Number(Fe),qty:ne,remarks:w[ce]||""}});try{let ce=await We(_,()=>CP(V,Y,t.user));te(`${ce.docType}# ${ce.docNo} saved: ${ce.lines.length} item${ce.lines.length===1?"":"s"} released.`),Object.keys(g).forEach(ne=>delete g[ne]),Object.keys(w).forEach(ne=>delete w[ne]),A(),await q(),R(ce)}catch(ce){te(Ie(ce),"error")}}),b("#relRecent",e).addEventListener("click",D=>{let _=D.target.closest("[data-rel]");_&&R(a[_.dataset.rel])}));window.__relView=R;window.__relReload=q;let P=D=>D.docType==="TS"?Zh(D,n):SS(D,n);function R(D){let _=Ct(`<div class="dialog-body">${P(D)}${cd(D)}
       <div class="actions">${i&&!D.voided?`<button type="button" class="btn btn-danger-ghost" id="rv">Void this ${m(D.docType)}</button><button type="button" class="btn btn-ghost" id="re">Edit details</button><span class="grow"></span>`:""}
         <button type="button" class="btn btn-ghost" data-close>Close</button><button type="button" class="btn btn-primary" id="rp">Print</button></div></div>`,{wide:!0});b("#rp",_).addEventListener("click",()=>wt(D.docType==="TS"?KP(D,n):GP(D,n))),b("#re",_)?.addEventListener("click",()=>{_.close(),ud("rel",D,t,V=>(q(),R({...V,id:D.id})))}),b("#rv",_)?.addEventListener("click",async()=>{let V=prompt(`Reason for voiding ${D.docType}# ${D.docNo}:`);if(V!==null)try{await PP(D.id,V,t.user),te(`${D.docType}# ${D.docNo} voided; the quantities are back on the PO.`),_.close(),q()}catch(Y){te(Ie(Y),"error")}})}let T=D=>({...D,siNo:D.drNo});function k(D,_={}){let V={};return D.forEach(Y=>{var ce;(V[ce=Y.businessUnit||"(business unit not set)"]||(V[ce]=[])).push(Y)}),Object.entries(V).sort((Y,ce)=>Y[0].localeCompare(ce[0])).map(([Y,ce])=>{let ne=[...new Set(ce.map(se=>se.encodedBy||se.createdBy?.name).filter(Boolean))];return rd(ce.map(T),n,{heading:Y,prepared:{name:ne.length===1?ne[0]:t.user.name},minRows:_.minRows??12})}).join("")}function x(D){let _=k(D),V=Ct(`<div class="dialog-body">${_}<div class="actions"><button type="button" class="btn btn-ghost" data-close>Close</button><button type="button" class="btn btn-primary" id="lp">Print receiving log</button></div></div>`,{wide:!0});b("#lp",V).addEventListener("click",()=>wt(_))}let S=()=>Object.fromEntries(["from","to","status","project","bu","cat","q"].map(D=>[D,b(`#poFilters [name=${D}]`,e).value])),p=D=>(D.releases||[]).map(_=>`${_.docType}# ${_.docNo}${_.issuedTo?" / "+_.issuedTo:""}${(D.releases||[]).length>1?` (${K(_.qty)})`:""}`).join("; "),v=()=>{let D=S(),_=D.q.trim().toLowerCase();return s.flatMap(V=>V.lines.map((Y,ce)=>({d:V,l:Y,i:ce}))).filter(({d:V,l:Y})=>{let ce=V.voided?"Voided":Y.qtyAccepted<=0?"Rejected":Y.balance<=0?"Released":Y.released>0?"Partially released":"Pending release";return!(D.status==="open"&&!(Y.balance>0&&!V.voided)||D.status&&D.status!=="open"&&ce!==D.status||D.project&&V.project.toUpperCase()!==D.project.toUpperCase()||D.bu&&(V.businessUnit||"")!==D.bu||D.cat&&(V.category||"")!==D.cat||_&&!`${V.poNo} ${V.drNo} ${V.supplier} ${Y.description} ${p(Y)} ${V.project} ${V.businessUnit||""} ${V.category||""}`.toLowerCase().includes(_))})},C=(D,_)=>D.voided?"Voided":_.qtyAccepted<=0?"Rejected":_.balance<=0?"Released":_.released>0?"Partially released":"Pending release",O=["DATE","Unit","Qty","Item description","Supplier","DR#","PO#","Plate #","Received by","Inspected by","Accepted","Rejected","Partial Acceptance","Remarks","Requested by","RS Approved","Cost","Total","Project","Business unit","Category","MDR# / TS# / Issued to","Date issued","RS","Project / Business unit","Balance","Status"],L=({d:D,l:_})=>[me(D.date),m(_.uom),K(_.qtyDelivered),m(_.description),m(D.supplier),m(D.drNo),m(D.poNo),m(D.plateNo),m(D.receivedBy),m(D.inspectedBy),_.status==="Accepted"?"\u2713":"",_.status==="Rejected"?"\u2713":"",_.status==="Partially Accepted"?`\u2713 ${K(_.qtyAccepted)}`:"",m([_.remarks,D.remarks].filter(Boolean).join("; ")),m(D.requestedBy),m(D.rsApprovedBy),ue(_.cost),ue(_.total),m(D.project),m(D.businessUnit||""),m(D.category||""),m(p(_)),(_.releases||[]).map(V=>me(V.date)).join(", "),m([...new Set([D.rsNo,...(_.releases||[]).map(V=>V.rsNo)].filter(Boolean))].join(", ")),m([...new Set((_.releases||[]).map(V=>V.businessUnit))].join(", ")),K(_.balance),jt(C(D,_))];function I(){let D=b("#poFilters [name=project]",e),_=D.value,V=[...new Set(s.map(se=>se.project))].sort((se,Fe)=>se.localeCompare(Fe));D.innerHTML='<option value="">All projects</option>'+V.map(se=>`<option ${se===_?"selected":""}>${m(se)}</option>`).join("");let Y=s.filter(se=>!se.voided),ce=Y.flatMap(se=>se.lines);b("#poKpis",e).innerHTML=[["PO deliveries",Y.length,"received in the dates, plus open ones"],["Items waiting",ce.filter(se=>se.balance>0).length,"still in the warehouse"],["Value received",ue(ce.reduce((se,Fe)=>se+Fe.total,0)),"accepted qty \xD7 cost"],["Value released",ue(ce.reduce((se,Fe)=>se+Fe.released*Fe.cost,0)),"by MDR / TS"]].map(([se,Fe,pt])=>`<div class="kpi"><span class="k">${se}</span><span class="v">${Fe}</span><span class="sub">${pt}</span></div>`).join("");let ne=v();b("#poOut",e).innerHTML=`<table class="report po-log"><thead><tr><th colspan="10"></th><th colspan="3">Action taken</th><th colspan="14"></th></tr><tr>${O.map(se=>`<th>${se}</th>`).join("")}</tr></thead>
       <tbody>${ne.length?ne.map(se=>`<tr${se.d.voided?' class="voided"':""}>${L(se).map((Fe,pt)=>`<td class="${[2,16,17,25].includes(pt)?"n":[10,11,12].includes(pt)?"c":""}">${Fe}</td>`).join("")}<td class="row-actions">${se.i===0?`<button type="button" class="btn btn-ghost btn-sm" data-log="${m(se.d.id)}">Receiving log</button>`:""}${i&&se.i===0&&!se.d.voided&&!se.d.poId?`<button type="button" class="btn btn-ghost btn-sm" data-pedit="${m(se.d.id)}">Edit</button>`:""}${i&&se.i===0&&!se.d.voided&&se.d.lines.every(Fe=>Fe.released<=0)?`<button type="button" class="btn btn-ghost btn-sm" data-void="${m(se.d.id)}">Void delivery</button>`:""}</td></tr>`).join(""):Le(28,"No PO items match.")}</tbody></table>`,f&&M()}b("#poFilters",e).addEventListener("change",D=>{D.target.name==="from"||D.target.name==="to"?q():I()}),b("#poFilters [name=q]",e).addEventListener("input",I),b("#poXlsx",e).addEventListener("click",()=>{let D=v();er(`po-monitoring_${Me()}.xlsx`,[{name:"PO monitoring",cols:[11,7,7,36,26,16,12,11,16,16,9,9,10,24,18,18,10,12,24,14,16,28,14,12,22,9,16],rows:[O,...D.map(({d:_,l:V})=>[_.date,V.uom,V.qtyDelivered,V.description,_.supplier,_.drNo,_.poNo,_.plateNo,_.receivedBy,_.inspectedBy,V.status==="Accepted"?"\u2713":"",V.status==="Rejected"?"\u2713":"",V.status==="Partially Accepted"?V.qtyAccepted:"",[V.remarks,_.remarks].filter(Boolean).join("; "),_.requestedBy,_.rsApprovedBy,V.cost,V.total,_.project,_.businessUnit||"",_.category||"",p(V),(V.releases||[]).map(Y=>Y.date).join(", "),[...new Set([_.rsNo,...(V.releases||[]).map(Y=>Y.rsNo)].filter(Boolean))].join(", "),[...new Set((V.releases||[]).map(Y=>Y.businessUnit))].join(", "),V.balance,C(_,V)])]}])}),b("#poPrint",e).addEventListener("click",()=>{let D=v(),_=S();wt(`<article class="doc doc-landscape po-print">
@@ -17833,7 +18208,21 @@ This typically indicates that your device does not have a healthy Internet conne
 .dm-signs > div { text-align: center; font-size: 10.5px; }
 .dm-line { border-bottom: 1px solid #111; min-height: 18px; font-weight: 700; font-size: 11.5px; padding-bottom: 2px; }
 .dm-mur + .dm-mur { break-before: page; margin-top: 24px; }
-`,document.head.append(H)}let He=()=>({mur:A,dmur:ge,status:P,receiving:x,issuance:C,projects:v})[a]();function Re(){o&&(b("#summary",e).innerHTML=O(),b("#out",e).innerHTML=He())}b("#print",e).addEventListener("click",()=>{if(!o)return;if(a==="dmur")return L().length?wt(Oe()):te("No items were withdrawn in this period.","error");if(a==="receiving"){let Z=o.receipts.map(j=>({...j,lines:j.lines.filter(re=>M(re.code))})).filter(j=>j.lines.length),U=[...new Set(Z.map(j=>j.encodedBy||j.createdBy?.name).filter(Boolean))];return wt(rd(Z,r,{category:o.p.category||"All categories",prepared:{name:U.length===1?U[0]:t.user.name},minRows:0}))}let H=a==="mur"?"Material Utilization Report":rs[a];wt(`<article class="doc doc-landscape">
+`,document.head.append(H)}let He=()=>({mur:A,dmur:ge,status:P,receiving:x,issuance:C,projects:v})[a]();function Re(){o&&(b("#summary",e).innerHTML=O(),b("#out",e).innerHTML=He())}b("#print",e).addEventListener("click",()=>{if(!o)return;let __rL=()=>o.receipts.filter(H=>!H.voided).flatMap(H=>H.lines.filter(Z=>M(Z.code)&&Number(Z.qtyAccepted)>0).map((Z,U)=>({w:H,l:Z,k:U,cat:t.items.find(j=>j.code===Z.code)?.category||"Uncategorized"}))).sort((H,Z)=>(H.w.date||"").localeCompare(Z.w.date||"")||String(H.w.rrNo).localeCompare(String(Z.w.rrNo),void 0,{numeric:!0})||H.k-Z.k),__rI=()=>{let H={};return __rL().forEach(Z=>(H[Z.cat]=H[Z.cat]||[]).push(Z)),Object.entries(H).sort((Z,U)=>Z[0].localeCompare(U[0]))},__rq=X=>[X.w.rrNo,X.w.poNo?"PO#"+X.w.poNo:"",X.w.siNo?"DR/SI#"+X.w.siNo:"",X.w.rsNo?"RS#"+X.w.rsNo:"",X.l.remarks||X.w.remarks||""].map(Y=>String(Y).trim()).filter(Boolean).join(" ");function __rOe(){let[H,Z]=pe();return __rI().map(([U,j])=>`<article class="doc doc-landscape dm-mur">
+      <header class="dm-head"><img class="dm-logo" src="${Ga}" alt="BIGBEN">
+        <div class="dm-title"><b>MATERIAL RECEIVING REPORT (${m(String(U).toUpperCase())})</b><span>${m(H)}</span><span>${m(Z)}</span></div></header>
+      <div class="dm-meta"><div><b>Period Covered :</b> ${m(J())}</div><div><b>Site Location :</b> ${m(r.siteLocation||"Pulilan, Bulacan")}</div></div>
+      <table class="dm-table">
+        <colgroup><col style="width:8%"><col style="width:27%"><col style="width:5%"><col style="width:6%"><col style="width:11%"><col style="width:7.5%"><col style="width:6%"><col style="width:7.5%"><col></colgroup>
+        <thead><tr><th>CODE</th><th>Description</th><th>U/M</th><th>QTY</th><th>SUPPLIER</th><th>DATE</th><th>COST</th><th>TOTAL COST</th><th>REMARKS</th></tr></thead>
+        <tbody>${j.map(re=>`<tr><td>${m(re.l.code)}</td><td>${m(re.l.description)}</td><td>${m(re.l.uom)}</td><td class="n">${B(re.l.qtyAccepted)}</td><td class="c">${m(re.w.supplier)}</td><td class="c">${oe(re.w.date)}</td><td class="n">${B(re.l.unitPrice)}</td><td class="n">${B(re.l.totalPrice)}</td><td>${m(__rq(re))}</td></tr>`).join("")}</tbody>
+      </table>
+      <div class="dm-signs">
+        <div><div class="dm-line">${m(String(r.preparedBy||"").toUpperCase())}</div><span>${m(String(r.preparedTitle||"Warehouseman").toUpperCase())}</span></div>
+        <div><div class="dm-line">${m(String(r.checkedBy||"").toUpperCase())}</div><span>${m(r.checkedTitle||"In-Charge")}</span></div>
+        <div><div class="dm-line">${m(r.notedBy||"")}</div><span>${m(r.notedTitle||"IM Head")}</span></div>
+      </div>
+    </article>`).join("")}if(a==="dmur"||a==="issuance")return L().length?wt(Oe()):te("No items were withdrawn in this period.","error");if(a==="receiving")return __rL().length?wt(__rOe()):te("No items were received in this period.","error");let H=a==="mur"?"Material Utilization Report":rs[a];wt(`<article class="doc doc-landscape">
       <header class="doc-head">
         <div><img class="doc-logo" src="${xt}" alt=""><strong>${m(r.company)}</strong><br>${m(r.address)}</div>
         <div class="doc-title">${m(H)}${a==="mur"?`<small>${m(r.formCode)}</small>`:""}</div>
@@ -18150,7 +18539,7 @@ This typically indicates that your device does not have a healthy Internet conne
         <button class="btn btn-ghost" id="out">Sign out</button>
         ${op()}
       </section>
-    </main>`,b("#out").addEventListener("click",es),b("#finishForm")?.addEventListener("submit",Pt(async n=>{n.preventDefault();let s=Object.fromEntries(new FormData(n.target));try{await We(n.submitter,()=>lP(s)),te("Admin account ready."),location.reload()}catch(a){te(Ie(a),"error")}}))}function CA(){let e=xe.user.role==="admin",t=Object.entries(ns).filter(([,i])=>!i.admin||e).map(([i,n])=>({receiving:"Transactions",reports:"Records",users:"Admin"}[i]?`<div class="nav-group">${{receiving:"Transactions",reports:"Records",users:"Admin"}[i]}</div>`:"")+`<a href="#/${i}" data-route="${i}">${yA(i)}<span>${n.label}</span></a>`+(i==="purchaseorders"?NA(xe.user):window.__subnav?window.__subnav(i,xe.user):[]).map(([s,a])=>`<a href="#/${i}/${s}" data-route="${i}/${s}" data-parent="${i}" class="nav-sub"><span>${a}</span></a>`).join("")).join("");jr.innerHTML=`
+    </main>`,b("#out").addEventListener("click",es),b("#finishForm")?.addEventListener("submit",Pt(async n=>{n.preventDefault();let s=Object.fromEntries(new FormData(n.target));try{await We(n.submitter,()=>lP(s)),te("Admin account ready."),location.reload()}catch(a){te(Ie(a),"error")}}))}function CA(){let e=xe.user.role==="admin",t=Object.entries(ns).filter(([,i])=>!i.admin||e).map(([i,n])=>({receiving:"Transactions",reports:"Records",users:"Admin"}[i]?`<div class="nav-group">${{receiving:"Transactions",reports:"Records",users:"Admin"}[i]}</div>`:"")+`<a href="#/${i}" data-route="${i}">${yA(i)}<span>${n.label}</span></a>`+(i==="purchaseorders"?(window.__poSubs?window.__poSubs(NA(xe.user),xe.user):NA(xe.user)):window.__subnav?window.__subnav(i,xe.user):[]).map(([s,a])=>`<a href="#/${i}/${s}" data-route="${i}/${s}" data-parent="${i}" class="nav-sub"><span>${a}</span></a>`).join("")).join("");jr.innerHTML=`
     <div class="shell">
       <aside class="side" id="side">
         <div class="side-head">

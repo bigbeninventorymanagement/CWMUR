@@ -16932,6 +16932,65 @@ window.__appReceiverList=true;/* IM Big Ben additions (extras-1):
     });
   }
 
+  // ------------------------------------------------------------------ PO release: "To" follows the PO's project
+  // Ticking an item on Release (MDR / TS) puts that PO's project in "Receiving warehouse / To".
+  // Runs in the capture phase, before the app redraws the rows.
+  function relHint(text, warn) {
+    var f = document.getElementById("relForm"); if (!f || !f.businessUnit) return;
+    var h = document.getElementById("sbRelHint");
+    if (!h) {
+      h = document.createElement("small"); h.id = "sbRelHint"; h.className = "hint";
+      h.style.display = "block"; h.style.marginTop = "4px";
+      f.businessUnit.closest("label").appendChild(h);
+    }
+    h.textContent = text || ""; h.hidden = !text;
+    h.style.color = warn ? "var(--danger, #b42318)" : "";
+  }
+  // projects of the ticked items, by row key; kept here because Find can hide ticked rows from the page
+  var relPicked = {};
+  function relSync() {
+    // the app clears its picks after a save; its summary line is empty when nothing is picked
+    var sum = document.getElementById("relSum");
+    if (!sum || !sum.textContent.trim()) relPicked = {};
+  }
+  document.addEventListener("change", function (e) {
+    var cb = e.target;
+    if (!cb || !cb.matches || !cb.matches("#relRows input.rk")) return;
+    var f = document.getElementById("relForm"), sel = f && f.businessUnit;
+    var tr = cb.closest("tr"); if (!sel || !tr) return;
+    relSync();
+    var key = tr.getAttribute("data-k") || "";
+    var cells = tr.children, project = cells[6] ? cells[6].textContent.trim() : "", po = cells[2] ? cells[2].textContent.trim() : "";
+    if (!cb.checked) {
+      delete relPicked[key];
+      var left = Object.keys(relPicked).map(function (k) { return String(relPicked[k] || "").toUpperCase(); });
+      var to = String(sel.value || "").toUpperCase();
+      // clear the note once nothing is ticked, or once the ticked items all match the slip's project again
+      if (!left.length || left.every(function (x) { return !x || x === to; })) relHint("");
+      return;
+    }
+    var others = Object.keys(relPicked).filter(function (k) { return k !== key; }).map(function (k) { return relPicked[k]; });
+    relPicked[key] = project;
+    if (!project) return;
+    var cur = sel.value;
+    var clash = others.filter(function (x) { return x && x.toUpperCase() !== project.toUpperCase(); })[0];
+    if (others.length && cur && cur.toUpperCase() !== project.toUpperCase()) {
+      relHint("This item is for project " + project + " (PO# " + po + "), but this " + f.docType.value + " goes to " + cur + ". Release different projects on separate slips.", true);
+      return;
+    }
+    if (clash) {
+      relHint("The ticked items are for different projects (" + clash + " and " + project + "). Release different projects on separate slips.", true);
+      return;
+    }
+    var opt = Array.prototype.filter.call(sel.options, function (o) { return o.value && o.value.toUpperCase() === project.toUpperCase(); })[0];
+    if (!opt) { opt = document.createElement("option"); opt.value = opt.textContent = project; sel.appendChild(opt); }
+    if (sel.value !== opt.value) { sel.value = opt.value; sel.dispatchEvent(new Event("change", { bubbles: true })); }
+    relHint("Set from PO# " + po + ": project " + opt.value + ".");
+  }, true);
+  document.addEventListener("click", function (e) {
+    if (e.target && e.target.closest && e.target.closest("#relSave")) setTimeout(function () { relSync(); if (!Object.keys(relPicked).length) relHint(""); }, 1500);
+  });
+
   // ------------------------------------------------------------------ wiring
   var css = document.createElement("style");
   css.textContent =
